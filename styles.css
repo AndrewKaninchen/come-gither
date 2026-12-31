@@ -3,6 +3,8 @@
 	padding: var(--size-4-4);
 }
 .come-gither-preview-actions {
+	flex-wrap: wrap;
+	align-items: center;
 	display: flex;
 	gap: var(--size-4-2);
 	margin-bottom: var(--size-4-4);

@@ -1,22 +1,22 @@
-# Come Gither
+# Come Gither (Markdown fork)
 
-Sync your Obsidian vault with a GitHub repository through the GitHub API. Come Gither works on desktop and mobile, including iPad. It does not need git on your device.
+This fork of [Come Gither](https://github.com/kaleho/come-gither) syncs Markdown notes between Obsidian and GitHub. It runs on mobile and desktop without a local Git installation.
 
-## Why
+**Markdown only** is on by default. Attachments and Obsidian settings stay on each device. Existing files outside the selection stay in place. Switching modes rescans the vault. Disable automatic sync before switching and review the preview.
 
-Real git implementations struggle on mobile with large repositories. Come Gither talks to the GitHub API instead. It downloads and uploads only the files that changed. The cost of a sync grows with your edits, not with the size of your vault.
+On a fresh vault the preview reads the branch, commit and file list. It displays 100 changes per page. Small notes that could contain LFS pointers are checked during the pull. The plugin requests up to 50 notes per GitHub GraphQL query, compares each result with the Git blob ID and requests raw bytes if needed. Use **Pull only** to download without pushing. If the network drops, run it again to resume from a saved checkpoint.
 
 ## Features
 
 - **Two-way sync.** The plugin creates real commits on your repository. Other devices and plain git see normal history.
-- **Placeholders for large binaries.** Text files and the config folder sync fully, up to the download limit. Binary files (PDFs, images, audio) arrive as empty placeholders. Open one, and the plugin offers to download it. A setting switches between "ask first" and "download immediately".
+- **Placeholders for large binaries (all-files mode).** Text files and the config folder sync fully, up to the download limit. Binary files (PDFs, images, audio) arrive as empty placeholders. Open one, and the plugin offers to download it. A setting switches between "ask first" and "download immediately".
 - **Free up space.** The command *Remove local copy (keep on GitHub)* turns a downloaded file back into a placeholder.
 - **Conflict resolution.** When both sides change a text file, the plugin merges the edits when they do not overlap. When they overlap, it keeps your local file and saves the server version under `_conflicts/` for review. A "remote wins" mode takes the server version instead. The config folder always takes the server version. When an overwrite would replace your changed file with a placeholder, your local copy is saved under `_conflicts/` first.
 - **Preview before you sync.** The command *Preview sync* lists incoming and outgoing changes. Each outgoing change has a Revert button.
 - **Safe interruption.** A killed or backgrounded pull resumes where it stopped. An interrupted upload restarts, but nothing appears on GitHub until the final commit lands.
 - **Log export.** The command *Export sync log* writes the sync log to a note, so you can share it from any device.
 - **Ribbon menu.** The Come Gither icon in the ribbon opens a menu: *Sync now*, *Preview sync*, *Export sync log*, *Show beta features*, and each beta command when beta features are on.
-- **Large files through Git LFS.** Files over 100 MB, up to 2 GB, go to GitHub through Git LFS. Raise **Largest upload (MB)** above 100 to push them. An LFS file you edit stays in LFS at any size. LFS files from GitHub arrive as placeholders and download when you open them. A notice shows the progress of each LFS upload and download. The sync commit adds one line per file to `.gitattributes` and never removes lines. LFS files count toward your LFS quota (10 GiB storage and 10 GiB download per month included on Free and Pro). Desktop git needs [git-lfs](https://git-lfs.com) installed to see these files.
+- **Large files through Git LFS (all-files mode).** Files over 100 MB, up to 2 GB, go to GitHub through Git LFS. Raise **Largest upload (MB)** above 100 to push them. An LFS file you edit stays in LFS at any size. LFS files from GitHub arrive as placeholders and download when you open them. A notice shows the progress of each LFS upload and download. The sync commit adds one line per file to `.gitattributes` and never removes lines. LFS files count toward your LFS quota (10 GiB storage and 10 GiB download per month included on Free and Pro). Desktop git needs [git-lfs](https://git-lfs.com) installed to see these files.
 
 ## Network use disclosure
 
@@ -33,7 +33,7 @@ The plugin needs a GitHub personal access token (fine-grained, Contents read and
 1. Create a fine-grained personal access token with Contents read and write access to your vault repository.
 2. [Install the plugin](#install) and open its settings.
 3. Enter the repository owner, name, branch, and your token.
-4. Run the command **Sync now**.
+4. Run **Preview sync**, then **Pull only**. Review local changes before using **Sync now** for two-way sync.
 
 The first sync of a large vault takes a while and is safe to interrupt. Start it when the app can stay in the foreground.
 
@@ -44,7 +44,7 @@ The first sync of a large vault takes a while and is safe to interrupt. Start it
 - **Largest automatic download (MB)** — text files above this size, and all binary files, stay placeholders until you open them.
 - **Largest upload (MB)** — files above this size are skipped on push. The default is 30. Files over 100 MB go through Git LFS (limit: 2 GB). A large upload can run out of memory on a phone.
 - **Automatic sync interval (minutes)** — 0 is off; otherwise 3 to 60.
-- **Pull when Obsidian starts** — on by default. The startup pull never pushes; local edits and deletions wait for a manual or interval sync.
+- **Pull when Obsidian starts** — off by default for new installs. The startup pull never pushes; local edits and deletions wait for a manual or interval sync.
 - **Deletion guard threshold** — 10 by default. A pull that would delete more files than this on the device, or a push that would delete more than this on GitHub, stops and asks first. Automatic and startup syncs pause instead until you run **Sync now**. 0 turns the guard off.
 - **Enable beta features** — off by default. Turns on unfinished features. They may change or break.
 
@@ -77,15 +77,12 @@ The results show in a window and go to the sync log. If a step fails, run **Expo
 
 ## Install
 
-Come Gither is in the Obsidian community plugin list.
+1. Download the plugin ZIP from [this fork’s releases](https://github.com/AndrewKaninchen/come-gither/releases/latest).
+2. Close Obsidian. In your file manager, show hidden files. Copy the three extracted files into `.obsidian/plugins/come-gither/` inside your vault, creating the folder if needed.
+3. If upgrading, replace only `main.js`, `manifest.json` and `styles.css`. Leave `data.json` and the sync state in place.
+4. Reopen Obsidian and enable **Come Gither (Markdown fork)** under Community plugins.
 
-1. In Obsidian, open **Settings → Community plugins**.
-2. Select **Browse**, then search for "Come Gither".
-3. Select **Install**, then **Enable**.
-
-You can also open the [plugin page](https://obsidian.md/plugins?id=come-gither) and select **Install**. Obsidian updates the plugin like any other community plugin.
-
-If you installed an earlier version through BRAT, you can remove the BRAT entry. The community version replaces it.
+The fork shares the original plugin ID to preserve settings. Installing a community directory update can replace the fork. Use the releases linked above for updates.
 
 ## License
 

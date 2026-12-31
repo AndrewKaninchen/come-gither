@@ -47,6 +47,7 @@ interface ComeGitherSettings {
 	maxAutoFetchMB: number;
 	maxPushMB: number;
 	autoSyncMinutes: number; // 0 = off; otherwise clamped to 3..60
+	markdownOnly: boolean;
 	pullOnStart: boolean;
 	deletionGuardThreshold: number; // 0 = off; a pull or push deleting more files asks first
 	betaFeatures: boolean; // shows the commands listed in src/beta.ts
@@ -62,7 +63,8 @@ const DEFAULT_SETTINGS: ComeGitherSettings = {
 	maxAutoFetchMB: 100,
 	maxPushMB: 30,
 	autoSyncMinutes: 0,
-	pullOnStart: true,
+	markdownOnly: true,
+	pullOnStart: false,
 	deletionGuardThreshold: 10,
 	betaFeatures: false,
 };
@@ -127,7 +129,10 @@ class AdapterFiles implements Files {
 		const walk = async (dir: string): Promise<void> => {
 			const listing = await this.adapter.list(dir);
 			out.push(...listing.files);
-			for (const sub of listing.folders) await walk(sub);
+			for (const sub of listing.folders) {
+				if ([".git", ".trash", "_conflicts"].includes(sub.toLowerCase())) continue;
+				await walk(sub);
+			}
 		};
 		await walk(normalizePath(prefix === "" ? "/" : prefix));
 		return out;
@@ -338,6 +343,7 @@ const PREVIEW_VIEW = "come-gither-preview";
 
 const INCOMING_LABELS: Record<string, string> = {
 	fetch: "Will download",
+	inspect: "Download or LFS placeholder (checked on pull)",
 	placeholder: "Placeholder will be added",
 	delete: "Will be deleted here",
 	"both-changed": "Conflict: merge will be tried",
@@ -384,10 +390,10 @@ class PreviewView extends ItemView {
 	async reload(): Promise<void> {
 		const el = this.contentEl;
 		el.empty();
-		el.createEl("p", { text: "Checking…" });
+		const progress = el.createEl("p", { text: "Listing local files…" });
 		let plan: SyncPlan;
 		try {
-			plan = await this.plugin.previewPlan();
+			plan = await this.plugin.previewPlan((message) => progress.setText(message));
 		} catch (e) {
 			el.empty();
 			el.createEl("p", { text: `Preview failed: ${e instanceof Error ? e.message : String(e)}` });
@@ -396,7 +402,14 @@ class PreviewView extends ItemView {
 		el.empty();
 		const root = el.createDiv({ cls: "come-gither-preview" });
 
+		root.createEl("p", {
+			text: `${this.plugin.settings.markdownOnly ? "Markdown only" : "All files"} · ${plan.incoming.length} incoming · ${plan.outgoing.length} outgoing`,
+		});
 		const header = root.createDiv({ cls: "come-gither-preview-actions" });
+		const pullBtn = header.createEl("button", { text: "Pull only" });
+		pullBtn.addEventListener("click", () => {
+			void this.plugin.runSync(true, false).then(() => this.reload());
+		});
 		const syncBtn = header.createEl("button", { text: "Sync now" });
 		syncBtn.addClass("mod-cta");
 		syncBtn.addEventListener("click", () => {
@@ -435,17 +448,39 @@ class PreviewView extends ItemView {
 		if (items.length === 0) return;
 		root.createEl("h4", { text: title });
 		const list = root.createDiv({ cls: "come-gither-preview-list" });
-		for (const item of items) {
-			const row = list.createDiv({ cls: "come-gither-preview-row" });
-			const info = row.createDiv({ cls: "come-gither-preview-info" });
-			info.createDiv({ cls: "come-gither-preview-path", text: item.path });
-			const label = labels[item.action] ?? item.action;
-			info.createDiv({
-				cls: "come-gither-preview-action",
-				text: item.size === undefined ? label : `${label} (${formatSize(item.size)})`,
-			});
-			if (extra) extra(row, item);
-		}
+		const pageSize = 100;
+		const controls = root.createDiv({ cls: "come-gither-preview-actions" });
+		let offset = 0;
+		const render = (): void => {
+			list.empty();
+			controls.empty();
+			for (const item of items.slice(offset, offset + pageSize)) {
+				const row = list.createDiv({ cls: "come-gither-preview-row" });
+				const info = row.createDiv({ cls: "come-gither-preview-info" });
+				info.createDiv({ cls: "come-gither-preview-path", text: item.path });
+				const label = labels[item.action] ?? item.action;
+				info.createDiv({
+					cls: "come-gither-preview-action",
+					text: item.size === undefined ? label : `${label} (${formatSize(item.size)})`,
+				});
+				if (extra) extra(row, item);
+			}
+			if (items.length <= pageSize) return;
+			const change = (step: number) => {
+				offset += step;
+				render();
+				list.scrollTop = 0;
+				list.scrollIntoView({ block: "start" });
+			};
+			const previous = controls.createEl("button", { text: "Previous" });
+			previous.disabled = offset === 0;
+			previous.onclick = () => change(-pageSize);
+			controls.createSpan({ text: `${offset + 1}–${Math.min(offset + pageSize, items.length)} of ${items.length}` });
+			const next = controls.createEl("button", { text: "Next" });
+			next.disabled = offset + pageSize >= items.length;
+			next.onclick = () => change(pageSize);
+		};
+		render();
 	}
 }
 
@@ -455,6 +490,7 @@ export default class ComeGitherPlugin extends Plugin {
 	private vaultFiles!: AdapterFiles;
 	private statusEl: HTMLElement | null = null;
 	private syncing = false;
+	private syncNotice?: Notice;
 	private lazySizes = new Map<string, number>();
 	private intervalId: number | null = null;
 	// One engine + one StateStore for the whole plugin: every entry point shares
@@ -511,6 +547,11 @@ export default class ComeGitherPlugin extends Plugin {
 			id: "export-log",
 			name: "Export sync log",
 			callback: () => void this.exportLog(),
+		});
+		this.addCommand({
+			id: "pull-only",
+			name: "Pull only",
+			callback: () => void this.runSync(true, false),
 		});
 		this.addCommand({
 			id: "preview-sync",
@@ -642,8 +683,11 @@ export default class ComeGitherPlugin extends Plugin {
 
 	private async buildSession(): Promise<{ engine: SyncEngine; state: StateStore }> {
 		const client = this.gitHubClient();
-		const state = new StateStore(this.vaultFiles, `${this.pluginDir}/sync-state.json`);
-		await state.load(`${this.settings.owner}/${this.settings.repo}#${this.settings.branch}`);
+		// Avoid rewriting a multi-megabyte index every 20 notes. The
+		// elapsed-time checkpoint and final flush still apply.
+		const state = new StateStore(this.vaultFiles, `${this.pluginDir}/sync-state.json`, Date.now, 250);
+		const scope = this.settings.markdownOnly ? ":markdown" : "";
+		await state.load(`${this.settings.owner}/${this.settings.repo}#${this.settings.branch}${scope}`);
 		if (state.rebaselined) {
 			this.logger.log("warn", "sync state was unreadable or pointed at another repository; re-baselining");
 			if (!this.rebaselineNoticed) {
@@ -654,6 +698,12 @@ export default class ComeGitherPlugin extends Plugin {
 		const engine = new SyncEngine(client, this.vaultFiles, state, this.logger.log, {
 			branch: this.settings.branch,
 			textExtensions: DEFAULT_TEXT_EXTENSIONS,
+			markdownOnly: this.settings.markdownOnly,
+			onPullProgress: (done, total) => {
+				this.syncNotice?.setMessage(done < total
+					? `Come Gither: pulling ${done} / ${total}`
+					: "Come Gither: finishing local checks…");
+			},
 			maxAutoFetchBytes: this.settings.maxAutoFetchMB * 1048576,
 			maxPushBytes: this.settings.maxPushMB * 1048576,
 			conflictPolicy: this.settings.conflictPolicy,
@@ -706,9 +756,9 @@ export default class ComeGitherPlugin extends Plugin {
 		await this.app.workspace.getLeaf(true).setViewState({ type: PREVIEW_VIEW, active: true });
 	}
 
-	async previewPlan(): Promise<SyncPlan> {
+	async previewPlan(progress: (message: string) => void): Promise<SyncPlan> {
 		const engine = await this.getEngine();
-		return engine.preview();
+		return engine.preview(progress);
 	}
 
 	async revertPath(path: string): Promise<void> {
@@ -729,7 +779,7 @@ export default class ComeGitherPlugin extends Plugin {
 		}
 	}
 
-	async runSync(startup = false, quiet = startup): Promise<void> {
+	async runSync(pullOnly = false, quiet = pullOnly): Promise<void> {
 		if (this.syncing) {
 			if (!quiet) new Notice("Come Gither: a sync is already running.");
 			return;
@@ -743,14 +793,14 @@ export default class ComeGitherPlugin extends Plugin {
 		this.setStatus("syncing…");
 		// The status bar is not shown on mobile, so a manual sync announces
 		// itself; interval and startup runs stay quiet.
-		if (!quiet) new Notice("Come Gither: syncing…");
+		if (!quiet) this.syncNotice = new Notice("Come Gither: checking GitHub…", 0);
 		try {
 			const engine = await this.getEngine();
 			// Startup honors the "Pull when Obsidian starts" toggle literally:
 			// it never pushes local edits or deletions without a command.
 			let pull: PullSummary;
 			let push: PushSummary | null = null;
-			if (startup) {
+			if (pullOnly) {
 				pull = await engine.pull();
 			} else {
 				({ pull, push } = await engine.sync());
@@ -787,8 +837,10 @@ export default class ComeGitherPlugin extends Plugin {
 			// A retried pull may have added placeholders before the failure.
 			await this.refreshLazyIndex().catch(() => {});
 		} finally {
-			await this.logger.flush();
+			this.syncNotice?.hide();
+			this.syncNotice = undefined;
 			this.syncing = false;
+			await this.logger.flush();
 		}
 	}
 
@@ -1021,6 +1073,8 @@ export default class ComeGitherPlugin extends Plugin {
 	}
 }
 
+const MARKDOWN_DESC = "Sync .md files only. Leave attachments and Obsidian settings on each device. Changing this setting rescans the vault.";
+
 const UPLOAD_DESC =
 	"Files above this size are skipped on push. Files over 100 MB go to GitHub through Git LFS (limit: 2 GB). A large upload can run out of memory on a phone.";
 
@@ -1072,6 +1126,7 @@ class ComeGitherSettingTab extends PluginSettingTab {
 				desc: "0 turns it off. Other values land between 3 and 60.",
 				control: { type: "number", key: "autoSyncMinutes", min: 0, max: 60, defaultValue: 0 },
 			},
+			{ name: "Markdown only", desc: MARKDOWN_DESC, control: { type: "toggle", key: "markdownOnly", defaultValue: true } },
 			{ name: "Pull when Obsidian starts", control: { type: "toggle", key: "pullOnStart" } },
 			{
 				name: "Deletion guard threshold",
@@ -1132,6 +1187,10 @@ class ComeGitherSettingTab extends PluginSettingTab {
 			.setDesc("Fine-grained token with Contents read and write. Stored in plain text on this device only.")
 			.addText((t) => t.setValue(s.token).onChange((v) => ((s.token = v.trim()), save())));
 
+		new Setting(containerEl)
+			.setName("Markdown only")
+			.setDesc(MARKDOWN_DESC)
+			.addToggle((t) => t.setValue(s.markdownOnly).onChange((v) => ((s.markdownOnly = v), save())));
 		new Setting(containerEl)
 			.setName("Conflict policy")
 			.setDesc("Merge tries a three-way merge and saves the remote copy of unresolved conflicts under _conflicts/. Remote wins takes the server version.")

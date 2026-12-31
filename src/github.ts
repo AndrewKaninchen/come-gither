@@ -89,6 +89,34 @@ export class GitHubClient {
 		return { entries: body.tree, truncated: body.truncated };
 	}
 
+	/** Fetch a bounded group of text blobs by immutable id. The engine verifies
+	 * the exact bytes before allowing them into the regular pull path. */
+	async getTextBlobs(shas: string[]): Promise<Map<string, ArrayBuffer>> {
+		const fields = shas.map((sha, i) =>
+			`b${i}: object(oid: ${JSON.stringify(sha)}) { ... on Blob { text isTruncated } }`,
+		);
+		const res = await this.call("POST", "/graphql", {
+			query: `query($owner:String!, $repo:String!) {
+				repository(owner:$owner, name:$repo) { ${fields.join(" ")} }
+			}`,
+			variables: { owner: this.opts.owner, repo: this.opts.repo },
+		});
+		const result = this.json<{
+			data?: { repository?: Record<string, { text: string | null; isTruncated: boolean } | null> };
+			errors?: { message: string }[];
+		}>(res);
+		const repo = result.data?.repository;
+		if (!repo || result.errors?.length) {
+			throw new Error(result.errors?.[0]?.message ?? "GitHub returned no repository for the batch");
+		}
+		const data = new Map<string, ArrayBuffer>();
+		shas.forEach((sha, i) => {
+			const blob = repo[`b${i}`];
+			if (blob && !blob.isTruncated && blob.text !== null) data.set(sha, new TextEncoder().encode(blob.text).buffer);
+		});
+		return data;
+	}
+
 	async getBlobRaw(sha: string): Promise<ArrayBuffer> {
 		const res = await this.call("GET", `/git/blobs/${sha}`, undefined, {
 			Accept: "application/vnd.github.raw+json",
@@ -149,7 +177,7 @@ export class GitHubClient {
 		attempt = 1,
 	): Promise<HttpResponse> {
 		const res = await this.http.request({
-			url: `${API}/repos/${this.opts.owner}/${this.opts.repo}${path}`,
+			url: path === "/graphql" ? `${API}/graphql` : `${API}/repos/${this.opts.owner}/${this.opts.repo}${path}`,
 			method,
 			headers: {
 				Authorization: `Bearer ${this.opts.token}`,

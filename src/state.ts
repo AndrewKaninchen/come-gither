@@ -49,6 +49,7 @@ export class StateStore {
 		private files: Files,
 		private path: string,
 		private now: () => number = () => Date.now(),
+		private flushEvery = FLUSH_EVERY,
 	) {}
 
 	async load(expectedRemote?: string): Promise<void> {
@@ -121,7 +122,7 @@ export class StateStore {
 
 	private async bump(): Promise<void> {
 		this.dirty += 1;
-		if (this.dirty >= FLUSH_EVERY || this.now() - this.lastFlushAt >= FLUSH_MS) {
+		if (this.dirty >= this.flushEvery || this.now() - this.lastFlushAt >= FLUSH_MS) {
 			await this.flush();
 		}
 	}

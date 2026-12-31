@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import esbuild from "esbuild";
 import process from "process";
 
@@ -6,6 +7,7 @@ const prod = process.argv[2] === "production";
 const context = await esbuild.context({
 	entryPoints: ["src/main.ts"],
 	bundle: true,
+	banner: { js: "/*!\n" + readFileSync("LICENSE", "utf8").replace(/\r\n/g, "\n") + "*/" },
 	external: [
 		"obsidian",
 		"electron",

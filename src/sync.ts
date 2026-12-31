@@ -11,6 +11,7 @@ export interface GitHubApi {
 		sha: string,
 		recursive: boolean,
 	): Promise<{ entries: { path: string; mode: string; type: "blob" | "tree"; sha: string | null; size?: number }[]; truncated: boolean }>;
+	getTextBlobs?(shas: string[]): Promise<Map<string, ArrayBuffer>>;
 	getBlobRaw(sha: string): Promise<ArrayBuffer>;
 	createBlob(data: ArrayBuffer): Promise<string>;
 	createTree(baseTree: string, entries: { path: string; mode: string; type: "blob" | "tree"; sha: string | null }[]): Promise<string>;
@@ -19,6 +20,8 @@ export interface GitHubApi {
 }
 
 export interface SyncConfig {
+	markdownOnly?: boolean;
+	onPullProgress?: (done: number, total: number) => void;
 	branch: string;
 	textExtensions: string[];
 	maxAutoFetchBytes: number;
@@ -90,6 +93,7 @@ export interface PushSummary {
 
 export type IncomingAction =
 	| "fetch"
+	| "inspect"
 	| "placeholder"
 	| "delete"
 	| "both-changed"
@@ -196,8 +200,8 @@ export class SyncEngine {
 		return this.locked(() => this.doEvict(path));
 	}
 
-	preview(): Promise<SyncPlan> {
-		return this.locked(() => this.doPreview());
+	preview(progress?: (message: string) => void): Promise<SyncPlan> {
+		return this.locked(() => this.doPreview(progress));
 	}
 
 	revert(path: string): Promise<"reverted" | "reverted-new" | "clean"> {
@@ -261,21 +265,41 @@ export class SyncEngine {
 	}
 
 	/** Read-only classification of what the next sync would do. Writes nothing; fetches only tiny blobs to spot LFS pointers (LFS on). */
-	private async doPreview(): Promise<SyncPlan> {
+	private async doPreview(progress?: (message: string) => void): Promise<SyncPlan> {
 		const plan: SyncPlan = { headMoved: false, incoming: [], outgoing: [] };
 		const agreedDeleted = new Set<string>();
+		const identical = new Set<string>();
 		const localPaths = new Set(
 			(await this.files.listRecursive("")).filter((p) => !this.excluded(p)),
 		);
+		progress?.("Reading the GitHub file list…");
 		const head = await this.gh.getRef(this.config.branch);
 		if (head !== this.state.state.lastSyncedCommit) {
 			plan.headMoved = true;
 			const { treeSha } = await this.gh.getCommit(head);
 			const remote = await this.listRemote(treeSha);
+			const present = new Set([...localPaths].map((p) => p.toLowerCase()));
 			for (const [path, blob] of remote) {
 				if (this.excluded(path)) continue;
 				const entry = this.state.state.files[path];
 				if (entry && entry.baseBlobSha === blob.sha) continue;
+				// Absent or unchanged local notes cannot conflict. Defer tiny
+				// pointer checks until pull, where the bytes serve the download.
+				if (this.config.markdownOnly && (entry
+					? await this.localShaIfChanged(path, entry, false) === "clean"
+					: !present.has(path.toLowerCase()))) {
+					const action = this.isLazyTarget(path, blob.size) ? "placeholder"
+						: this.config.lfs && blob.size < POINTER_MAX_BYTES ? "inspect" : "fetch";
+					plan.incoming.push({ path, action });
+					continue;
+				}
+				// After a branch change the device may already have exactly this
+				// note. A local match needs no server request or outgoing action.
+				if (this.config.markdownOnly && !entry && await this.localShaIfChanged(path, entry, false, blob.size) === blob.sha) {
+					identical.add(path);
+					plan.incoming.push({ path, action: "adopt" });
+					continue;
+				}
 				const { action } = await this.classifyIncoming(path, (await this.detectLfs(blob, entry)).blob, entry, false);
 				plan.incoming.push({ path, action });
 			}
@@ -297,7 +321,10 @@ export class SyncEngine {
 				plan.incoming.push({ path, action: localSha === "clean" ? "delete" : "keep-local" });
 			}
 		}
+		let checked = 0;
 		for (const path of localPaths) {
+			if (checked++ % 100 === 0) progress?.(`Checking local files ${checked} / ${localPaths.size}`);
+			if (identical.has(path)) continue;
 			const entry = this.state.state.files[path];
 			const stat = await this.files.stat(path);
 			if (!stat) continue;
@@ -410,7 +437,7 @@ export class SyncEngine {
 			listed = await listLocal();
 		}
 		const lfsCandidates = this.config.lfs ? await this.lfsCandidates(listed) : [];
-		if (await this.appendGitattributes(lfsCandidates)) listed = await listLocal();
+		if (!this.config.markdownOnly && await this.appendGitattributes(lfsCandidates)) listed = await listLocal();
 		const localPaths = new Set(listed);
 		let lfsIndex = 0;
 
@@ -558,7 +585,7 @@ export class SyncEngine {
 		// ponytail: assumes GitHub still holds the blob (true unless history was purged and gc'd).
 		const readded: string[] = [];
 		for (const [path, entry] of Object.entries(this.state.state.files)) {
-			if (!entry.keep || treeEntries.some((e) => e.path === path)) continue;
+			if (this.excluded(path) || !entry.keep || treeEntries.some((e) => e.path === path)) continue;
 			treeEntries.push({ path, mode: entry.mode ?? "100644", type: "blob", sha: entry.baseBlobSha });
 			readded.push(path);
 		}
@@ -663,12 +690,36 @@ export class SyncEngine {
 			summary.kept = guarded.length;
 		}
 
-		for (const [path, blob] of remote) {
-			if (this.excluded(path)) continue;
-			const entry = this.state.state.files[path];
-			if (entry && entry.baseBlobSha === blob.sha) continue;
-			await this.applyRemoteChange(path, blob, entry, summary);
+		const changes = [...remote].filter(([path, blob]) =>
+			!this.excluded(path) && this.state.state.files[path]?.baseBlobSha !== blob.sha,
+		);
+		for (let start = 0; start < changes.length;) {
+			// Keep only one batch in memory. The sequential writer still checks
+			// local edits, LFS, conflicts and checkpoints immediately before use.
+			let end = start;
+			let bytes = 0;
+			const ids = new Set<string>();
+			while (end < changes.length && end - start < 50) {
+				const [path, blob] = changes[end];
+				if (this.config.markdownOnly && !this.isLazyTarget(path, blob.size) && blob.size <= 512 * 1024) {
+					if (bytes + blob.size > 512 * 1024) break;
+					bytes += blob.size;
+					ids.add(blob.sha);
+				}
+				end++;
+			}
+			this.config.onPullProgress?.(start, changes.length);
+			const batch = ids.size > 1 && this.gh.getTextBlobs ? await this.gh.getTextBlobs([...ids]) : new Map<string, ArrayBuffer>();
+			for (let i = start; i < end; i++) {
+				const [path, blob] = changes[i];
+				const data = batch.get(blob.sha);
+				// GitHub may recode text. Fall back to raw bytes for any mismatch.
+				const verified = data && await gitBlobSha1(data) === blob.sha ? data : undefined;
+				await this.applyRemoteChange(path, blob, this.state.state.files[path], summary, verified);
+			}
+			start = end;
 		}
+		this.config.onPullProgress?.(changes.length, changes.length);
 
 		let localList: string[] | null = null;
 		for (const [path, entry] of Object.entries(this.state.state.files)) {
@@ -728,8 +779,9 @@ export class SyncEngine {
 		listed: RemoteBlob,
 		entry: FileEntry | undefined,
 		summary: PullSummary,
+		batchData?: ArrayBuffer,
 	): Promise<void> {
-		const { blob, data: prefetched } = await this.detectLfs(listed, entry);
+		const { blob, data: prefetched } = await this.detectLfs(listed, entry, batchData);
 		const { action, localSha } = await this.classifyIncoming(path, blob, entry, true);
 		if (action === "adopt") {
 			await this.record(path, blob.sha, false, undefined, blob.mode, blob.lfs);
@@ -992,9 +1044,9 @@ export class SyncEngine {
 	 * small enough to be a pointer is fetched and checked. Callers skip blobs whose sha matches the entry, so
 	 * an unchanged pointer is never refetched; the bytes come back for reuse.
 	 */
-	private async detectLfs(blob: RemoteBlob, entry: FileEntry | undefined): Promise<{ blob: RemoteBlob; data?: ArrayBuffer }> {
-		if (!(this.config.lfs || entry?.lfs) || blob.size >= POINTER_MAX_BYTES) return { blob };
-		const data = await this.gh.getBlobRaw(blob.sha);
+	private async detectLfs(blob: RemoteBlob, entry: FileEntry | undefined, batchData?: ArrayBuffer): Promise<{ blob: RemoteBlob; data?: ArrayBuffer }> {
+		if (!(this.config.lfs || entry?.lfs) || blob.size >= POINTER_MAX_BYTES) return { blob, data: batchData };
+		const data = batchData ?? await this.gh.getBlobRaw(blob.sha);
 		const lfs = parseLfsPointer(data);
 		return { blob: lfs ? { ...blob, lfs } : blob, data };
 	}
@@ -1173,6 +1225,7 @@ export class SyncEngine {
 		// Case-insensitive: on the case-insensitive filesystems Obsidian runs on,
 		// a differently-cased remote path resolves to the same local file.
 		const lower = path.toLowerCase();
+		if (this.config.markdownOnly && (!lower.endsWith(".md") || this.inConfigDir(path))) return true;
 		return this.config.excludedPrefixes.some((p) => lower.startsWith(p.toLowerCase()));
 	}
 

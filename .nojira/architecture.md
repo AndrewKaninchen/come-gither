@@ -2,9 +2,9 @@
 
 ## Components
 
-**`SyncEngine` (`src/sync.ts`)** is the core. It owns pull, push, sync (pull then push, retried on a not-fast-forward), preview, revert, lazy fetch, and evict. A single promise-chain lock serializes every operation, because they all read and write the same files and state. `classifyIncoming` is the one classification of a remote change, shared by pull and preview so the preview panel can never disagree with what sync does. A deletion guard (`guardDeletions`) stops any operation that would delete more than a threshold of files until a confirmer approves.
+**`SyncEngine` (`src/sync.ts`)** is the core. It owns pull, push, sync (pull then push, retried on a not-fast-forward), preview, revert, lazy fetch, and evict. A single promise-chain lock serializes every operation, because they all read and write the same files and state. In Markdown mode, preview defers LFS checks for new or clean notes until pull. Files with conflicting edits still use `classifyIncoming`. A deletion guard (`guardDeletions`) stops any operation that would delete more than a threshold of files until a confirmer approves.
 
-**`GitHubClient` (`src/github.ts`)** wraps the GitHub Git Data API: refs, commits, trees, blobs. It classifies failures into `GitHubError` kinds (auth, not-found, not-fast-forward, rate-limited, too-large) and retries rate limits with an injected sleep.
+**`GitHubClient` (`src/github.ts`)** uses the GitHub Git Data API and fetches batches of notes by object ID through GraphQL. A batch is limited to 50 notes and 512 KiB of source content. Pull verifies every blob ID before writing. It classifies failures into `GitHubError` kinds (auth, not-found, not-fast-forward, rate-limited, too-large) and retries rate limits with an injected sleep.
 
 **`StateStore` (`src/state.ts`)** persists `sync-state.json`: the last synced commit and a per-path entry (base blob sha, local size/mtime fingerprint, lazy flag, remote size, git mode). The file is stamped `owner/repo#branch`; a mismatch or unusable file re-baselines. Writes flush on a count/time cadence.
 
